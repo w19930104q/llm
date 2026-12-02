@@ -6,7 +6,15 @@ import llm_echo
 import pytest
 import sqlite_utils
 from pydantic import Field
-from pytest_httpx2 import IteratorStream
+try:
+    from pytest_httpx2 import IteratorStream
+except ImportError:
+    class IteratorStream:
+        """Minimal IteratorStream for pytest_httpx2 >= 1.0 compatibility."""
+        def __init__(self, iterator):
+            self._iterator = iterator
+        def __iter__(self):
+            return iter(self._iterator)
 
 import llm
 from llm.plugins import pm

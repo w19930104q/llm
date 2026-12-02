@@ -414,6 +414,24 @@ class LogStore:
             self.create_thread(name=name, id=thread_id)
         return thread_id
 
+    def delete_thread(self, thread_id: str) -> None:
+        """Remove a thread without deleting its messages.
+
+        Messages are content-addressed and shared across threads, so
+        deleting a thread only removes the pointer — the messages
+        themselves stay in the store for any other thread that
+        references them. Orphaned messages (those no longer reachable
+        from any thread) can be cleaned up separately if needed.
+
+        Raises ``KeyError`` if ``thread_id`` does not exist.
+        """
+        if not self.db["threads"].count_where("id = ?", [thread_id]):
+            raise KeyError(thread_id)
+        # Remove the turn records for this thread first, then the
+        # thread pointer itself. Messages stay — they are shared.
+        self.db["turns"].delete_where("thread_id = ?", [thread_id])
+        self.db["threads"].delete(thread_id)
+
     def fork(
         self,
         message_hash_: str,

@@ -2415,3 +2415,119 @@ def test_log_to_db_does_not_store_failed_response(store, error_class):
     assert store.db["threads"].count == 0
     assert store.db["turns"].count == 0
     assert store.db["messages"].count == 0
+
+
+# -- delete thread --------------------------------------------------
+
+
+class TestDeleteThread:
+    def test_delete_removes_thread_and_turns(self, store):
+        thread_id = store.create_thread(name="Test")
+        store.append(thread_id, [llm.user("Hi"), llm.assistant("Hello")])
+        assert store.db["threads"].count == 1
+        assert store.db["turns"].count == 0
+        store.delete_thread(thread_id)
+        assert store.db["threads"].count == 0
+
+    def test_delete_preserves_shared_messages(self, store):
+        attachment = Attachment(type="image/png", content=b"shared-png")
+        original = store.create_thread(name="Original")
+        store.append(original, [llm.user("describe", attachment)])
+        store.append(original, [llm.assistant("Response")])
+        fork_point = store.thread_tip(original)
+        forked = store.fork(fork_point, name="Branch")
+        store.append(original, [llm.user("original path")])
+        store.append(forked, [llm.user("branch path")])
+        msg_count_before = store.db["messages"].count
+        store.delete_thread(forked)
+        assert store.db["threads"].count == 1
+        assert store.db["messages"].count == msg_count_before, (
+            f"Messages deleted! Was {msg_count_before}, now {store.db['messages'].count}"
+        )
+        msgs = store.thread_messages(original)
+        first = msgs[0]
+        att_parts = [
+            p for p in first.parts
+            if isinstance(p, AttachmentPart) and p.attachment
+        ]
+        assert len(att_parts) == 1
+        assert att_parts[0].attachment.content == b"shared-png"
+
+    def test_delete_unknown_thread_raises(self, store):
+        with pytest.raises(KeyError):
+            store.delete_thread("nonexistent")
+
+    def test_delete_then_fork_on_same_messages(self, store):
+        """Deleting a branch leaves the shared messages intact for re-forking."""
+        original = store.create_thread(name="Original")
+        store.append(original, [llm.user("Hi"), llm.assistant("Hello")])
+        fork_point = store.thread_tip(original)
+        forked1 = store.fork(fork_point, name="Branch1")
+        store.append(forked1, [llm.user("branch1")])
+        store.delete_thread(forked1)
+        # Fork again from the same point - should work because messages still exist
+        forked2 = store.fork(fork_point, name="Branch2")
+        store.append(forked2, [llm.user("branch2")])
+        msgs = store.thread_messages(forked2)
+        assert len(msgs) == 3
+        assert msgs[0].parts[0].text == "Hi"
+
+
+# -- attachments in branches -----------------------------------------
+
+
+class TestAttachmentBranching:
+    TINY_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 20
+
+    def test_attachment_survives_fork_in_both_branches(self, store):
+        attachment = Attachment(type="image/png", content=self.TINY_PNG)
+        original = store.create_thread(name="Original")
+        store.append(original, [llm.user("describe", attachment)])
+        fork_point = store.append(original, [llm.assistant("Response")])
+        forked = store.fork(fork_point, name="Branch")
+        store.append(original, [llm.user("original path")])
+        store.append(forked, [llm.user("branch path")])
+        for name, tid in [("Original", original), ("Branch", forked)]:
+            msgs = store.thread_messages(tid)
+            first = msgs[0]
+            att_parts = [
+                p for p in first.parts
+                if isinstance(p, AttachmentPart) and p.attachment
+            ]
+            assert len(att_parts) == 1, f"{name}: expected 1 attachment, got {len(att_parts)}"
+            assert att_parts[0].attachment.content == self.TINY_PNG
+
+    def test_attachment_in_long_chain_survives_reload(self, store):
+        attachment = Attachment(type="image/png", content=self.TINY_PNG)
+        messages = [llm.user("start", attachment)]
+        for i in range(10):
+            messages.append(llm.assistant(f"reply {i}"))
+            messages.append(llm.user(f"question {i}"))
+        tip = store.ensure_chain(messages)
+        loaded = store.load_chain(tip)
+        assert loaded == messages
+        first = loaded[0]
+        att_parts = [
+            p for p in first.parts
+            if isinstance(p, AttachmentPart) and p.attachment
+        ]
+        assert len(att_parts) == 1
+        assert att_parts[0].attachment.content == self.TINY_PNG
+
+    def test_multiple_attachments_in_different_messages(self, store):
+        a1 = Attachment(type="image/png", content=b"png1")
+        a2 = Attachment(type="image/png", content=b"png2")
+        messages = [
+            llm.user("first", a1),
+            llm.assistant("reply1"),
+            llm.user("second", a2),
+            llm.assistant("reply2"),
+        ]
+        tip = store.ensure_chain(messages)
+        loaded = store.load_chain(tip)
+        assert loaded == messages
+        assert loaded[0].parts[1].attachment.content == b"png1"
+        assert loaded[2].parts[1].attachment.content == b"png2"
+
+
+# -- delete thread --------------------------------------------------
