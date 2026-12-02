@@ -289,23 +289,29 @@ def get_embedding_model_aliases() -> dict[str, EmbeddingModel]:
 
 def get_async_model_aliases() -> dict[str, AsyncModel]:
     async_model_aliases = {}
-    for model_with_aliases in get_models_with_aliases():
-        if model_with_aliases.async_model:
-            for alias in model_with_aliases.aliases:
-                async_model_aliases[alias] = model_with_aliases.async_model
-            async_model_aliases[model_with_aliases.model.model_id] = (
-                model_with_aliases.async_model
-            )
+    models_with_aliases = get_models_with_aliases()
+    for mwa in models_with_aliases:
+        if mwa.async_model:
+            async_model_aliases[mwa.model.model_id] = mwa.async_model
+    for mwa in models_with_aliases:
+        if mwa.async_model:
+            for alias in mwa.aliases:
+                if alias not in async_model_aliases:
+                    async_model_aliases[alias] = mwa.async_model
     return async_model_aliases
 
 
 def get_model_aliases() -> dict[str, Model]:
     model_aliases = {}
-    for model_with_aliases in get_models_with_aliases():
-        if model_with_aliases.model:
-            for alias in model_with_aliases.aliases:
-                model_aliases[alias] = model_with_aliases.model
-            model_aliases[model_with_aliases.model.model_id] = model_with_aliases.model
+    models_with_aliases = get_models_with_aliases()
+    for mwa in models_with_aliases:
+        if mwa.model:
+            model_aliases[mwa.model.model_id] = mwa.model
+    for mwa in models_with_aliases:
+        if mwa.model:
+            for alias in mwa.aliases:
+                if alias not in model_aliases:
+                    model_aliases[alias] = mwa.model
     return model_aliases
 
 
