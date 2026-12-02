@@ -97,7 +97,16 @@ def test_prompt_keeps_completed_rounds(incremental_model, async_, stream, outcom
         assert isinstance(result.exception, RuntimeError)
     else:
         assert "Aborted!" in result.output
-    expected = ["Round 1", "Round 2"] if outcome == "limit" else ["Round 1"]
+    if outcome == "limit":
+        expected = ["Round 1", "Round 2"]
+    elif outcome in ("model-error", "interrupt"):
+        # Partial model output is now preserved on error/interrupt
+        expected = ["Round 1", "Unfinished response"]
+    elif outcome == "tool-interrupt":
+        # Tool-result turn is preserved (empty model response)
+        expected = ["Round 1", ""]
+    else:
+        expected = ["Round 1"]
     rows = read_rows()
     assert [row["response"] for row in rows] == expected
     assert rows[0]["prompt"] == "Start"
@@ -106,7 +115,7 @@ def test_prompt_keeps_completed_rounds(incremental_model, async_, stream, outcom
     assert rows[0]["tool_calls"][0]["tool_call_id"] == "call-1"
     # Commit before executing tools, not just in a finally block after failure.
     assert state["tool_snapshots"] == [["Round 1"]]
-    if outcome != "tool-interrupt":
+    if outcome not in ("tool-interrupt",):
         assert state["model_snapshots"] == [["Round 1"]]
 
 
@@ -121,7 +130,14 @@ def test_chat_keeps_completed_rounds(incremental_model, stream, outcome):
         args.append("--no-stream")
     result = CliRunner().invoke(cli, args, input="Start\nquit\n")
     assert result.exit_code != 0
-    expected = ["Round 1", "Round 2"] if outcome == "limit" else ["Round 1"]
+    if outcome == "limit":
+        expected = ["Round 1", "Round 2"]
+    elif outcome in ("model-error", "interrupt"):
+        expected = ["Round 1", "Unfinished response"]
+    elif outcome == "tool-interrupt":
+        expected = ["Round 1", ""]
+    else:
+        expected = ["Round 1"]
     assert [row["response"] for row in read_rows()] == expected
     assert state["tool_snapshots"] == [["Round 1"]]
 

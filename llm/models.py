@@ -2054,6 +2054,24 @@ class Response(_BaseResponse):
                 ex.tool_call = tool_call
                 ex.tool_results = list(tool_results)
                 raise
+            except KeyboardInterrupt:
+                # Create an error result and store partial results
+                # so the chain loop can preserve them before re-raising.
+                result = "Error: Tool execution was interrupted by user"
+                exception = "KeyboardInterrupt"
+                tool_result_obj = ToolResult(
+                    name=tool_call.name,
+                    output=result,
+                    attachments=[],
+                    tool_call_id=tool_call.tool_call_id,
+                    instance=_get_instance(tool.implementation),
+                    exception=exception,
+                )
+                tool_results.append(tool_result_obj)
+                # Store partial results on the response so the chain
+                # loop can retrieve them from the KeyboardInterrupt handler.
+                self._partial_tool_results = list(tool_results)
+                raise
             except Exception as ex:  # noqa: BLE001
                 result = f"Error: {ex}"
                 exception = ex
@@ -2149,16 +2167,17 @@ class Response(_BaseResponse):
             yield from self._chunks
             return
 
-        for chunk in self._iter_events():
-            text = self._process_chunk(chunk)
-            if text is not None:
-                yield text
-
-        if self.conversation:
-            self.conversation._record_response(self)
-        self._end = time.monotonic()
-        self._done = True
-        self._on_done()
+        try:
+            for chunk in self._iter_events():
+                text = self._process_chunk(chunk)
+                if text is not None:
+                    yield text
+        finally:
+            if self.conversation:
+                self.conversation._record_response(self)
+            self._end = time.monotonic()
+            self._done = True
+            self._on_done()
 
     def stream_events(self):
         """Yield StreamEvent objects as the model produces them.
@@ -2173,18 +2192,19 @@ class Response(_BaseResponse):
 
         self._start = time.monotonic()
         self._start_utcnow = datetime.datetime.now(datetime.timezone.utc)
-        for chunk in self._iter_events():
-            # _process_chunk appends to self._stream_events; use it as
-            # the canonical source for what to yield so the replay path
-            # matches the live path byte-for-byte.
-            self._process_chunk(chunk)
-            yield self._stream_events[-1]
-
-        if self.conversation:
-            self.conversation._record_response(self)
-        self._end = time.monotonic()
-        self._done = True
-        self._on_done()
+        try:
+            for chunk in self._iter_events():
+                # _process_chunk appends to self._stream_events; use it as
+                # the canonical source for what to yield so the replay path
+                # matches the live path byte-for-byte.
+                self._process_chunk(chunk)
+                yield self._stream_events[-1]
+        finally:
+            if self.conversation:
+                self.conversation._record_response(self)
+            self._end = time.monotonic()
+            self._done = True
+            self._on_done()
 
     def messages(self) -> list[Any]:
         """List of Message objects produced by this response.
@@ -2515,6 +2535,23 @@ class AsyncResponse(_BaseResponse):
                     ex.tool_call = tc
                     paused.append((idx, ex))
                     break
+                except KeyboardInterrupt:
+                    # Create an error result so partial results are
+                    # preserved before the interrupt propagates.
+                    output = "Error: Tool execution was interrupted by user"
+                    exception = "KeyboardInterrupt"
+                    tr = ToolResult(
+                        name=tc.name,
+                        output=output,
+                        attachments=attachments,
+                        tool_call_id=tc.tool_call_id,
+                        instance=_get_instance(tool.implementation),
+                        exception=exception,
+                    )
+                    indexed_results.append((idx, tr))
+                    # Store partial results and re-raise
+                    self._partial_tool_results = [r for _, r in sorted(indexed_results, key=lambda x: x[0])]
+                    raise
                 except Exception as ex:  # noqa: BLE001
                     output = f"Error: {ex}"
                     exception = ex
@@ -2630,6 +2667,9 @@ class AsyncResponse(_BaseResponse):
             except StopAsyncIteration:
                 await self._async_finalize()
                 raise
+            except (Exception, KeyboardInterrupt):
+                await self._async_finalize()
+                raise
             assert chunk is not None
             text = self._process_chunk(chunk)
             if text is not None:
@@ -2655,8 +2695,11 @@ class AsyncResponse(_BaseResponse):
                 assert chunk is not None
                 self._process_chunk(chunk)
                 yield self._stream_events[-1]
+        except (Exception, KeyboardInterrupt):
+            await self._async_finalize()
+            raise
         finally:
-            if not self._done:
+            if not self._done and hasattr(self, "_generator"):
                 await self._generator.aclose()
 
     async def messages(self) -> list[Any]:
@@ -3052,10 +3095,74 @@ class ChainResponse(_BaseChainResponse):
             ):
                 raise ValueError(f"Chain limit of {self.chain_limit} exceeded.")
 
-            # This could raise llm.CancelToolCall:
-            tool_results = current_response.execute_tool_calls(
-                before_call=self.before_call, after_call=self.after_call
-            )
+            # This could raise llm.CancelToolCall or KeyboardInterrupt:
+            try:
+                tool_results = current_response.execute_tool_calls(
+                    before_call=self.before_call, after_call=self.after_call
+                )
+            except KeyboardInterrupt:
+                # Preserve whatever partial results were collected, plus
+                # error results for any calls that were never attempted.
+                partial = getattr(current_response, '_partial_tool_results', None)
+                if partial is not None:
+                    tool_results = partial
+                    attempted = {tr.tool_call_id for tr in tool_results}
+                    for tc in current_response.tool_calls():
+                        if tc.tool_call_id not in attempted:
+                            tool_results.append(
+                                ToolResult(
+                                    name=tc.name,
+                                    output="Error: Tool execution was interrupted by user",
+                                    attachments=[],
+                                    tool_call_id=tc.tool_call_id,
+                                    exception="KeyboardInterrupt",
+                                )
+                            )
+                else:
+                    tool_results = [
+                        ToolResult(
+                            name=tc.name,
+                            output="Error: Tool execution was interrupted by user",
+                            attachments=[],
+                            tool_call_id=tc.tool_call_id,
+                            exception="KeyboardInterrupt",
+                        )
+                        for tc in current_response.tool_calls()
+                    ]
+                # Build the tool-result turn so it can be logged.
+                attachments = []
+                for tool_result in tool_results:
+                    attachments.extend(tool_result.attachments)
+                if tool_results:
+                    next_chain = _chain_for_tool_results(
+                        current_response, tool_results, attachments
+                    )
+                    interrupted_response = Response(
+                        Prompt(
+                            "",
+                            self.model,
+                            tools=current_response.prompt.tools,
+                            tool_results=tool_results,
+                            messages=next_chain,
+                            system=self.prompt._system,
+                            system_fragments=self.prompt.system_fragments,
+                            schema=self.prompt.schema,
+                            options=self.prompt.options,
+                            attachments=attachments,
+                            hide_reasoning=current_response.prompt.hide_reasoning,
+                        ),
+                        self.model,
+                        stream=False,
+                        key=self._key,
+                        conversation=self.conversation,
+                        before_call=self.before_call,
+                        after_call=self.after_call,
+                    )
+                    interrupted_response._done = True
+                    for callback in self._response_callbacks:
+                        callback(interrupted_response)
+                    self._responses.append(interrupted_response)
+                raise
             attachments = []
             for tool_result in tool_results:
                 attachments.extend(tool_result.attachments)
@@ -3201,10 +3308,76 @@ class AsyncChainResponse(_BaseChainResponse):
             ):
                 raise ValueError(f"Chain limit of {self.chain_limit} exceeded.")
 
-            # This could raise llm.CancelToolCall:
-            tool_results = await current_response.execute_tool_calls(
-                before_call=self.before_call, after_call=self.after_call
-            )
+            # This could raise llm.CancelToolCall or KeyboardInterrupt:
+            try:
+                tool_results = await current_response.execute_tool_calls(
+                    before_call=self.before_call, after_call=self.after_call
+                )
+            except KeyboardInterrupt:
+                # Preserve partial results and build error results for
+                # any calls that were never attempted.
+                partial = getattr(current_response, '_partial_tool_results', None)
+                if partial is not None:
+                    tool_results = partial
+                    attempted = {tr.tool_call_id for tr in tool_results}
+                    for tc in await current_response.tool_calls():
+                        if tc.tool_call_id not in attempted:
+                            tool_results.append(
+                                ToolResult(
+                                    name=tc.name,
+                                    output="Error: Tool execution was interrupted by user",
+                                    attachments=[],
+                                    tool_call_id=tc.tool_call_id,
+                                    exception="KeyboardInterrupt",
+                                )
+                            )
+                else:
+                    tool_results = [
+                        ToolResult(
+                            name=tc.name,
+                            output="Error: Tool execution was interrupted by user",
+                            attachments=[],
+                            tool_call_id=tc.tool_call_id,
+                            exception="KeyboardInterrupt",
+                        )
+                        for tc in await current_response.tool_calls()
+                    ]
+                if tool_results:
+                    attachments = []
+                    for tool_result in tool_results:
+                        attachments.extend(tool_result.attachments)
+                    next_chain = _chain_for_tool_results(
+                        current_response, tool_results, attachments
+                    )
+                    prompt = Prompt(
+                        "",
+                        self.model,
+                        tools=current_response.prompt.tools,
+                        tool_results=tool_results,
+                        messages=next_chain,
+                        system=self.prompt._system,
+                        system_fragments=self.prompt.system_fragments,
+                        schema=self.prompt.schema,
+                        options=self.prompt.options,
+                        attachments=attachments,
+                        hide_reasoning=current_response.prompt.hide_reasoning,
+                    )
+                    interrupted_response = AsyncResponse(
+                        prompt,
+                        self.model,
+                        stream=False,
+                        key=self._key,
+                        conversation=self.conversation,
+                        before_call=self.before_call,
+                        after_call=self.after_call,
+                    )
+                    interrupted_response._done = True
+                    for callback in self._response_callbacks:
+                        result = callback(interrupted_response)
+                        if inspect.isawaitable(result):
+                            await result
+                    self._responses.append(interrupted_response)
+                raise
             if tool_results:
                 attachments = []
                 for tool_result in tool_results:
