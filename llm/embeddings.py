@@ -100,6 +100,33 @@ class Collection:
 
         return cast(EmbeddingModel, self._model)
 
+    @staticmethod
+    def _normalize_value(
+        value: str | bytes | Attachment,
+        model: EmbeddingModel,
+    ) -> str | bytes | Attachment:
+        """Normalize a value before hashing and embedding.
+
+        When a text Attachment is passed to a model that does not support typed
+        attachments for that type, extract the text content so the embedding is
+        based on the text rather than on raw bytes.  This ensures that the same
+        textual content submitted as plain text, an inline file, or a path file
+        produces the same embedding vector and content hash.
+        """
+        if not isinstance(value, Attachment):
+            return value
+        attachment_type = value.resolve_type()
+        if attachment_type is None:
+            raise ValueError("Attachment has no content type")
+        if attachment_type in model.attachment_types:
+            return value
+        if model.supports_text and attachment_type.startswith("text/"):
+            content = value.content_bytes()
+            if content is None:
+                raise ValueError("Attachment has no content")
+            return content.decode("utf-8", errors="replace")
+        return value
+
     def count(self) -> int:
         """
         Count the number of items in the collection.
@@ -162,14 +189,16 @@ class Collection:
         """
         from llm import encode
 
+        model = self.model()
         value = self._materialize(value)
+        value = self._normalize_value(value, model)
         content_hash = self.content_hash(value)
         if self.db["embeddings"].count_where(
             "content_hash = ? and collection_id = ? and id = ?",
             [content_hash, self.id, id],
         ):
             return
-        embedding = self.model().embed(value, key=key)
+        embedding = model.embed(value, key=key)
         cast(Table, self.db["embeddings"]).insert(
             {
                 "collection_id": self.id,
@@ -235,11 +264,12 @@ class Collection:
         import llm
 
         batch_size = min(batch_size, (self.model().batch_size or batch_size))
+        model = self.model()
         iterator = iter(entries)
         collection_id = self.id
         while True:
             batch = [
-                (id, self._materialize(value), metadata)
+                (id, self._normalize_value(self._materialize(value), model), metadata)
                 for id, value, metadata in islice(iterator, batch_size)
             ]
             if not batch:
@@ -264,7 +294,7 @@ class Collection:
                 if (item[0], content_hash) not in existing_items
             ]
             embeddings = list(
-                self.model().embed_multi((item[1] for item in filtered_batch), key=key)
+                model.embed_multi((item[1] for item in filtered_batch), key=key)
             )
             if len(embeddings) != len(filtered_batch):
                 raise ValueError(

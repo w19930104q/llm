@@ -518,3 +518,182 @@ def test_embed_multi_with_metadata_keeps_completed_batches_on_mismatch(db_factor
         collection.embed_multi_with_metadata(entries, batch_size=2)
     # First batch committed, mismatched second batch did not
     assert collection.count() == 2
+
+
+class ContentUpdateEmbeddingModel(llm.EmbeddingModel):
+    model_id = "content-update-demo"
+    supports_binary = True
+    """Model that returns distinct vectors so content changes are observable."""
+
+    def __init__(self):
+        self.embedded_content = []
+
+    def embed_batch(self, items):
+        for item in items:
+            self.embedded_content.append(item)
+            if isinstance(item, str):
+                words = item.split()
+                embedding = [float(len(w)) for w in (words[:16] if words else ["0"])]
+            elif isinstance(item, llm.Attachment):
+                content = item.content_bytes()
+                if content is None:
+                    embedding = [0.0]
+                else:
+                    words = content.decode("utf-8", errors="replace").split()
+                    embedding = [float(len(w)) for w in (words[:16] if words else ["0"])]
+            else:
+                embedding = [float(len(item))]
+            embedding += [0.0] * (16 - len(embedding))
+            yield embedding
+
+
+@pytest.fixture
+def content_update_model():
+    return ContentUpdateEmbeddingModel()
+
+
+@pytest.fixture(autouse=True)
+def register_content_update_model(content_update_model):
+    class ContentUpdatePlugin:
+        __name__ = "ContentUpdatePlugin"
+
+        @llm.hookimpl
+        def register_embedding_models(self, register):
+            register(content_update_model)
+
+    from llm.plugins import pm
+    pm.register(ContentUpdatePlugin(), name="undo-content-update-plugin")
+    try:
+        yield
+    finally:
+        pm.unregister(name="undo-content-update-plugin")
+
+
+def test_same_content_text_and_inline_file_and_path_file(db_factory, tmp_path):
+    """Write same content via text, inline file, and path file; verify results."""
+    db = db_factory(memory=True)
+    collection = llm.Collection("multi", db, model_id="content-update-demo")
+
+    content_text = "hello world from all sources"
+
+    # 1. Write as plain text with metadata
+    collection.embed("text-1", content_text, metadata={"source": "text"}, store=True)
+
+    # 2. Write as inline file (Attachment with content) with metadata
+    inline_attachment = llm.Attachment(type="text/plain", content=content_text.encode("utf-8"))
+    collection.embed("inline-1", inline_attachment, metadata={"source": "inline"}, store=True)
+
+    # 3. Write as path file with metadata
+    file_path = tmp_path / "hello.txt"
+    file_path.write_text(content_text, "utf-8")
+    path_attachment = llm.Attachment(type="text/plain", path=str(file_path))
+    collection.embed("path-1", path_attachment, metadata={"source": "path"}, store=True)
+
+    assert collection.count() == 3
+
+    # Search: all three should appear with their metadata
+    results = collection.similar(content_text)
+    assert len(results) == 3, f"Expected 3 results, got {len(results)}"
+
+    by_id = {r.id: r for r in results}
+    assert "text-1" in by_id
+    assert "inline-1" in by_id
+    assert "path-1" in by_id
+    assert by_id["text-1"].metadata == {"source": "text"}
+    assert by_id["inline-1"].metadata == {"source": "inline"}
+    assert by_id["path-1"].metadata == {"source": "path"}
+    assert by_id["text-1"].score == pytest.approx(1.0)
+    assert by_id["inline-1"].score == pytest.approx(1.0)
+    assert by_id["path-1"].score == pytest.approx(1.0)
+
+
+def test_update_content_same_id_old_vector_not_matched(db_factory):
+    """Update content for same ID; old vector must not appear in search."""
+    db = db_factory(memory=True)
+    collection = llm.Collection("update", db, model_id="content-update-demo")
+
+    # Initial embeddings
+    collection.embed("a", "apple banana cherry", metadata={"v": 1}, store=True)
+    collection.embed("b", "dog elephant fox", metadata={"v": 1}, store=True)
+    collection.embed("c", "grape honey ice", metadata={"v": 1}, store=True)
+
+    assert collection.count() == 3
+
+    # Update id "a" with completely different content
+    collection.embed("a", "xylophone zebra yak", metadata={"v": 2}, store=True)
+
+    assert collection.count() == 3, f"Expected 3, got {collection.count()}"
+
+    # Verify the row was replaced (no duplicate id in DB)
+    a_rows = list(db["embeddings"].rows_where("id = ?", ["a"]))
+    assert len(a_rows) == 1, f"Expected 1 row for id='a', got {len(a_rows)}"
+
+    # Verify metadata was updated
+    import json
+    assert json.loads(a_rows[0]["metadata"]) == {"v": 2}
+
+    # Verify content was updated
+    assert a_rows[0]["content"] == "xylophone zebra yak"
+
+    # Search for the NEW content — "a" must be the top match
+    results_new = collection.similar("xylophone zebra yak")
+    result_ids_new = [r.id for r in results_new]
+    assert result_ids_new[0] == "a", (
+        f"Updated id='a' should be top match, got {result_ids_new}"
+    )
+
+    # Search for the OLD content — "a" must NOT be the top match
+    results_old = collection.similar("apple banana cherry")
+    result_ids_old = [r.id for r in results_old]
+    assert result_ids_old[0] != "a", (
+        f"Old vector for id='a' should not be top match! Results: {result_ids_old}"
+    )
+
+
+def test_embed_multi_update_same_id_old_vector_not_matched(db_factory):
+    """embed_multi update for same ID must replace old vector."""
+    db = db_factory(memory=True)
+    collection = llm.Collection("multi-update", db, model_id="content-update-demo")
+
+    collection.embed_multi_with_metadata(
+        [
+            ("1", "first embedding here", {"tag": "old"}),
+            ("2", "second embedding here", {"tag": "old"}),
+        ],
+        store=True,
+    )
+
+    assert collection.count() == 2
+
+    # Update id "1" with new content and new metadata
+    collection.embed_multi_with_metadata(
+        [
+            ("1", "completely different text", {"tag": "new"}),
+        ],
+        store=True,
+    )
+
+    assert collection.count() == 2
+
+    # Verify the row was replaced (no duplicate id in DB)
+    rows_1 = list(db["embeddings"].rows_where("id = ?", ["1"]))
+    assert len(rows_1) == 1, f"Expected 1 row for id='1', got {len(rows_1)}"
+
+    # Verify metadata was updated
+    import json
+    assert json.loads(rows_1[0]["metadata"]) == {"tag": "new"}
+
+    # Verify content was updated
+    assert rows_1[0]["content"] == "completely different text"
+
+    # New content of "1" should match "1" as top result
+    results_new = collection.similar("completely different text")
+    assert results_new[0].id == "1"
+    assert results_new[0].metadata == {"tag": "new"}
+
+    # Old content should NOT have "1" as top match
+    results_old = collection.similar("first embedding here")
+    result_ids_old = [r.id for r in results_old]
+    assert result_ids_old[0] != "1", (
+        f"Old vector for id='1' should not be top match! Results: {result_ids_old}"
+    )
