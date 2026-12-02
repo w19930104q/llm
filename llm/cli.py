@@ -1473,10 +1473,41 @@ def load_conversation(
         conversation_class = AsyncConversation if async_ else Conversation
         response_class = AsyncResponse if async_ else Response
         conversation = conversation_class.from_row(row)
+        store = LogStore(db)
+        # If this conversation has a thread in the content-addressed tables,
+        # take the history from there. That chain is the exact message list
+        # that was sent and returned, so reasoning signatures and provider
+        # metadata survive - unlike rebuilding from flattened legacy columns.
+        # Load it first so we can filter legacy responses to only those
+        # whose messages are still in the current branch.
+        thread_loaded = False
+        try:
+            conversation.loaded_messages = store.thread_messages(conversation_id)
+            thread_loaded = True
+        except KeyError:
+            pass
+
+        # Collect the set of message hashes in the loaded chain so we can
+        # filter legacy responses to the current branch only.
+        if thread_loaded and conversation.loaded_messages:
+            valid_hashes = set(store.message_hashes(conversation_id))
+        else:
+            valid_hashes = None
+
         for response in db["responses"].rows_where(
             "conversation_id = ?", [conversation_id], order_by="id"
         ):
             response_obj = response_class.from_row(db, response)
+            # If we have a loaded chain and this response's turn is not
+            # among its messages, skip it - it belongs to a truncated
+            # portion of the history. Responses without a corresponding
+            # turn (pre-migration era) are always included.
+            if valid_hashes is not None:
+                turn_row = db["turns"].find_one(response_obj.id)
+                if turn_row is not None:
+                    parent_hash = turn_row.get("parent_message_hash")
+                    if parent_hash is not None and parent_hash not in valid_hashes:
+                        continue
             if conversation.responses:
                 previous_response = conversation.responses[-1]
                 # SQLite rows store each response's legacy current-turn inputs
@@ -1489,16 +1520,6 @@ def load_conversation(
                     + list(response_obj.prompt.messages)
                 )
             conversation.responses.append(response_obj)
-
-        # If this conversation has a thread in the content-addressed tables,
-        # take the history from there. That chain is the exact message list
-        # that was sent and returned, so reasoning signatures and provider
-        # metadata survive - unlike the rebuild above, which can only work
-        # from the flattened legacy columns.
-        try:
-            conversation.loaded_messages = LogStore(db).thread_messages(conversation_id)
-        except KeyError:
-            pass
 
         # Plugin and server-side tools recorded against the first turn, for
         # the same reuse-on-continue behaviour the rebuilt responses provide.
@@ -2393,6 +2414,271 @@ def logs_list(
                 if usage_lines:
                     usage_markdown = "\n\n".join(usage_lines)
                     click.echo(f"## Token usage\n\n{usage_markdown}\n")
+
+
+
+
+
+@cli.group(
+    cls=DefaultGroup,
+    default="show",
+    default_if_no_args=True,
+)
+def thread():
+    "View and manage conversation threads"
+
+
+@thread.command(name="show")
+@click.argument("thread_id", required=False)
+@click.option(
+    "-d",
+    "--database",
+    type=click.Path(readable=True, dir_okay=False),
+    help="Path to log database",
+)
+@click.option("--hashes", is_flag=True, help="Show message content hashes")
+@click.option("-n", "--count", type=int, help="Show only the last N messages")
+def thread_show(thread_id, database, hashes, count):
+    """Show messages in a thread.
+
+    Without THREAD_ID, shows the most recent thread.
+    """
+    log_path = pathlib.Path(database) if database else logs_db_path()
+    if not log_path.exists():
+        raise click.ClickException(f"No log database found at {log_path}")
+    db = _cli_database(log_path)
+    migrate(db)
+    store = LogStore(db)
+
+    if thread_id is None:
+        matches = list(db.query(
+            "select id from threads order by id desc limit 1"
+        ))
+        if not matches:
+            raise click.ClickException("No threads found")
+        thread_id = matches[0]["id"]
+
+    try:
+        messages = store.thread_messages(thread_id)
+        message_hashes = store.message_hashes(thread_id)
+    except KeyError:
+        raise click.ClickException(f"Thread not found: {thread_id}")
+
+    if not messages:
+        click.echo("(empty thread)")
+        return
+
+    if count and count > 0:
+        messages = messages[-count:]
+        message_hashes = message_hashes[-count:]
+
+    thread_row = db["threads"].find_one(thread_id)
+    name_str = ""
+    if thread_row and thread_row.get("name"):
+        name_str = f" ({thread_row['name']})"
+    click.echo(f"Thread: {thread_id}{name_str}")
+    if thread_row and thread_row.get("forked_from"):
+        click.echo(f"Forked from: {thread_row['forked_from']}")
+
+    from llm.parts import (
+        TextPart, ReasoningPart, ToolCallPart,
+        ToolResultPart, AttachmentPart,
+    )
+
+    for i, (msg, hash_) in enumerate(zip(messages, message_hashes)):
+        role_label = click.style(msg.role, fg="cyan", bold=True)
+        if hashes:
+            hash_short = hash_[:20] if hash_ else "?"
+            click.echo(f"[{i}] {role_label} ({hash_short})")
+        else:
+            click.echo(f"[{i}] {role_label}")
+        for part in msg.parts:
+            if isinstance(part, TextPart):
+                click.echo(f"    {part.text}")
+            elif isinstance(part, ReasoningPart):
+                if part.redacted:
+                    click.echo(f"    {click.style('[reasoning redacted]', dim=True)}")
+                else:
+                    click.echo(f"    {click.style(part.text, dim=True)}")
+            elif isinstance(part, ToolCallPart):
+                click.echo(
+                    f"    {click.style('Tool call:', fg='yellow')} "
+                    f"{part.name}({json.dumps(part.arguments)})"
+                )
+            elif isinstance(part, ToolResultPart):
+                output_preview = (
+                    part.output[:200] + "..." if len(part.output) > 200
+                    else part.output
+                )
+                click.echo(
+                    f"    {click.style('Tool result:', fg='green')} "
+                    f"{part.name}: {output_preview}"
+                )
+            elif isinstance(part, AttachmentPart):
+                att = part.attachment
+                if att:
+                    desc = att.type or "attachment"
+                    if att.path:
+                        desc += f" ({att.path})"
+                    elif att.url:
+                        desc += f" ({att.url})"
+                    elif att.content:
+                        desc += f" ({len(att.content)} bytes)"
+                    click.echo(f"    {click.style('Attachment:', fg='magenta')} {desc}")
+
+
+@thread.command(name="truncate")
+@click.argument("thread_id", required=False)
+@click.argument("message_index", type=int, required=False)
+@click.option(
+    "-d",
+    "--database",
+    type=click.Path(readable=True, dir_okay=False),
+    help="Path to log database",
+)
+@click.option(
+    "--hash",
+    "message_hash_opt",
+    help="Truncate at this specific message hash (instead of index)",
+)
+def thread_truncate(thread_id, message_index, database, message_hash_opt):
+    """Truncate a thread at a specific message.
+
+    Deletes all messages after the given index (0-based) or hash.
+    The messages remain in the content store but are no longer part of
+    this thread. Fork the thread first if you want to keep the original.
+
+    Examples:
+
+    \b
+        llm thread truncate           # truncate most recent thread at last user message
+        llm thread truncate abc123 3  # truncate thread abc123 after message index 3
+        llm thread truncate --hash b2:abc...  # truncate at specific hash
+    """
+    log_path = pathlib.Path(database) if database else logs_db_path()
+    if not log_path.exists():
+        raise click.ClickException(f"No log database found at {log_path}")
+    db = _cli_database(log_path)
+    migrate(db)
+    store = LogStore(db)
+
+    if thread_id is None:
+        matches = list(db.query(
+            "select id from threads order by id desc limit 1"
+        ))
+        if not matches:
+            raise click.ClickException("No threads found")
+        thread_id = matches[0]["id"]
+
+    try:
+        messages = store.thread_messages(thread_id)
+    except KeyError:
+        raise click.ClickException(f"Thread not found: {thread_id}")
+
+    if not messages:
+        raise click.ClickException("Thread is empty, nothing to truncate")
+
+    if message_hash_opt:
+        target_hash = message_hash_opt
+    elif message_index is not None:
+        try:
+            target_hash = store.message_hashes(thread_id)[message_index]
+        except IndexError:
+            raise click.ClickException(
+                f"Message index {message_index} out of range "
+                f"(thread has {len(messages)} messages)"
+            )
+    else:
+        raise click.ClickException(
+            "Specify a message index or --hash to truncate at"
+        )
+
+    try:
+        store.truncate_thread(thread_id, target_hash)
+    except KeyError as e:
+        raise click.ClickException(str(e))
+
+    new_messages = store.thread_messages(thread_id)
+    click.echo(
+        f"Truncated thread {thread_id}: "
+        f"{len(messages)} -> {len(new_messages)} messages"
+    )
+
+
+@thread.command(name="fork")
+@click.argument("thread_id", required=False)
+@click.argument("message_index", type=int, required=False)
+@click.option(
+    "-d",
+    "--database",
+    type=click.Path(readable=True, dir_okay=False),
+    help="Path to log database",
+)
+@click.option(
+    "--hash",
+    "message_hash_opt",
+    help="Fork at this specific message hash (instead of index)",
+)
+@click.option("-n", "--name", help="Name for the new thread")
+def thread_fork(thread_id, message_index, database, message_hash_opt, name):
+    """Fork a thread at a specific message.
+
+    Creates a new thread that shares history with the original up to
+    the fork point. The original thread is unchanged.
+
+    Examples:
+
+    \b
+        llm thread fork abc123 2         # fork after message index 2
+        llm thread fork --hash b2:abc...  # fork at specific hash
+    """
+    log_path = pathlib.Path(database) if database else logs_db_path()
+    if not log_path.exists():
+        raise click.ClickException(f"No log database found at {log_path}")
+    db = _cli_database(log_path)
+    migrate(db)
+    store = LogStore(db)
+
+    if thread_id is None:
+        matches = list(db.query(
+            "select id from threads order by id desc limit 1"
+        ))
+        if not matches:
+            raise click.ClickException("No threads found")
+        thread_id = matches[0]["id"]
+
+    try:
+        messages = store.thread_messages(thread_id)
+    except KeyError:
+        raise click.ClickException(f"Thread not found: {thread_id}")
+
+    if not messages:
+        raise click.ClickException("Thread is empty, nothing to fork")
+
+    if message_hash_opt:
+        target_hash = message_hash_opt
+    elif message_index is not None:
+        try:
+            target_hash = store.message_hashes(thread_id)[message_index]
+        except IndexError:
+            raise click.ClickException(
+                f"Message index {message_index} out of range "
+                f"(thread has {len(messages)} messages)"
+            )
+    else:
+        raise click.ClickException(
+            "Specify a message index or --hash to fork at"
+        )
+
+    try:
+        new_id = store.fork(target_hash, name=name, forked_from=thread_id)
+    except KeyError as e:
+        raise click.ClickException(str(e))
+
+    new_messages = store.thread_messages(new_id)
+    click.echo(f"Forked thread {thread_id} -> {new_id}")
+    click.echo(f"New thread has {len(new_messages)} messages")
+
 
 
 @cli.group(

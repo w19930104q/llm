@@ -447,6 +447,92 @@ class LogStore:
         self.db["threads"].update(thread_id, {"tip_message_hash": tip})
         return tip
 
+
+    def truncate_thread(self, thread_id: str, message_hash: str) -> str:
+        """Truncate a thread at *message_hash*, discarding all later messages.
+
+        The thread's tip is moved to *message_hash*. Messages after that
+        point are not deleted from the store (another thread may still
+        reference them), but turns whose output messages are no longer
+        reachable from the new tip are removed so that ``llm logs`` and
+        ``load_conversation`` only see the truncated history.
+
+        The old tip is not preserved; call ``fork()`` first if you need
+        to keep the original branch.
+
+        Returns the new tip (same as *message_hash*).
+
+        Raises *KeyError* if *thread_id* or *message_hash* is unknown, or
+        if *message_hash* is not in this thread's ancestry.
+        """
+        thread_row = self.db["threads"].find_one(thread_id)
+        if thread_row is None:
+            raise KeyError(thread_id)
+        if not self.db["messages"].count_where("hash = ?", [message_hash]):
+            raise KeyError(message_hash)
+        # Walk up from the current tip to verify message_hash is
+        # actually in this thread's ancestry.
+        tip = thread_row["tip_message_hash"]
+        found = False
+        current = tip
+        while current is not None:
+            if current == message_hash:
+                found = True
+                break
+            row = self.db["messages"].find_one(current)
+            current = row["parent_hash"] if row else None
+        if not found:
+            raise KeyError(
+                "message %s is not in the ancestry of thread %s"
+                % (message_hash, thread_id)
+            )
+        # Collect the set of message hashes that remain in the chain
+        # after truncation - these are the valid parent/tip hashes.
+        valid_hashes = set(self._load_chain_hashes(message_hash))
+        # Remove turns whose output messages are no longer reachable.
+        # Also clean up child tables and legacy responses — SQLite FK
+        # enforcement is off by default and sqlite-utils does not enable
+        # it, and legacy responses whose turn id is gone would otherwise
+        # reappear in ``llm logs``.
+        for turn_row in list(self.db["turns"].rows_where(
+            "thread_id = ?", [thread_id]
+        )):
+            tip_hash = turn_row["tip_message_hash"]
+            if tip_hash is not None and tip_hash not in valid_hashes:
+                turn_id = turn_row["id"]
+                self.db["turn_tools"].delete_where("turn_id = ?", [turn_id])
+                self.db["turn_fragments"].delete_where("turn_id = ?", [turn_id])
+                self.db["turn_search"].delete_where("turn_id = ?", [turn_id])
+                self.db["tool_instantiations"].delete_where(
+                    "turn_id = ?", [turn_id]
+                )
+                # Legacy responses share the turn id; remove them so
+                # they don't reappear as orphaned rows.
+                self.db["responses"].delete_where("id = ?", [turn_id])
+                self.db["turns"].delete(turn_id)
+        self.db["threads"].update(thread_id, {"tip_message_hash": message_hash})
+        return message_hash
+
+    def message_hashes(self, thread_id: str) -> list:
+        """Return the ordered list of message hashes in this thread.
+
+        These are the content-addressed hashes, oldest first.
+        """
+        return self._load_chain_hashes(self.thread_tip(thread_id))
+
+    def _load_chain_hashes(self, tip):
+        """Walk the chain from *tip* to root, returning hashes oldest first."""
+        if tip is None:
+            return []
+        hashes = []
+        current = tip
+        while current is not None:
+            hashes.append(current)
+            row = self.db["messages"].find_one(current)
+            current = row["parent_hash"] if row else None
+        hashes.reverse()
+        return hashes
+
     # -- turns ---------------------------------------------------------
 
     def log(self, response, thread_id: str | None = None) -> str:

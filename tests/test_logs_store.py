@@ -2415,3 +2415,262 @@ def test_log_to_db_does_not_store_failed_response(store, error_class):
     assert store.db["threads"].count == 0
     assert store.db["turns"].count == 0
     assert store.db["messages"].count == 0
+
+
+# ---- truncation ------------------------------------------------------
+
+
+class TestTruncateThread:
+    def test_truncate_shortens_the_chain(self, store):
+        thread_id = store.create_thread(name="Test")
+        store.append(thread_id, [llm.user("Hi"), llm.assistant("Hello")])
+        store.append(thread_id, [llm.user("More"), llm.assistant("Reply")])
+
+        # Truncate at the first assistant message
+        hashes = store.message_hashes(thread_id)
+        assert len(hashes) == 4
+        store.truncate_thread(thread_id, hashes[1])  # after "Hello"
+
+        messages = store.thread_messages(thread_id)
+        assert len(messages) == 2
+        assert messages[0].parts[0].text == "Hi"
+        assert messages[1].parts[0].text == "Hello"
+
+    def test_truncate_removes_turns_after_cut_point(self, store, mock_model):
+        thread_id = store.create_thread(name="Test")
+        mock_model.enqueue(["Hello"])
+        response = mock_model.prompt("Hi")
+        response.text()
+        store.log(response, thread_id=thread_id)
+        mock_model.enqueue(["World"])
+        response2 = mock_model.prompt("Again")
+        response2.text()
+        store.log(response2, thread_id=thread_id)
+
+        assert store.db["turns"].count == 2
+
+        hashes = store.message_hashes(thread_id)
+        # Truncate after the first turn (2 messages: user+assistant)
+        store.truncate_thread(thread_id, hashes[1])
+
+        # Only the first turn's messages remain in the chain
+        assert store.db["turns"].count == 1
+
+    def test_truncate_at_tip_is_noop(self, store):
+        thread_id = store.create_thread()
+        store.append(thread_id, [llm.user("Hi"), llm.assistant("Hello")])
+        hashes = store.message_hashes(thread_id)
+        before = store.db["turns"].count
+        store.truncate_thread(thread_id, hashes[-1])
+        assert store.db["turns"].count == before
+        assert len(store.thread_messages(thread_id)) == 2
+
+    def test_truncate_unknown_message_hash_raises(self, store):
+        thread_id = store.create_thread()
+        store.append(thread_id, [llm.user("Hi")])
+        with pytest.raises(KeyError, match="not in the ancestry"):
+            store.truncate_thread(thread_id, "b2:nonexistent")
+
+    def test_truncate_unknown_thread_raises(self, store):
+        with pytest.raises(KeyError):
+            store.truncate_thread("nonexistent", "b2:abc")
+
+    def test_truncate_other_threads_are_unaffected(self, store):
+        t1 = store.create_thread(name="One")
+        t2 = store.create_thread(name="Two")
+        store.append(t1, [llm.user("Hi"), llm.assistant("Hello")])
+        store.append(t2, [llm.user("Hey"), llm.assistant("Hi there")])
+
+        h1 = store.message_hashes(t1)
+        store.truncate_thread(t1, h1[0])
+
+        assert len(store.thread_messages(t1)) == 1
+        assert len(store.thread_messages(t2)) == 2
+
+
+class TestMessageHashes:
+    def test_empty_thread_returns_empty_list(self, store):
+        thread_id = store.create_thread()
+        assert store.message_hashes(thread_id) == []
+
+    def test_hashes_are_ordered_oldest_first(self, store):
+        thread_id = store.create_thread()
+        store.append(thread_id, [llm.user("First"), llm.assistant("Second")])
+        hashes = store.message_hashes(thread_id)
+        assert len(hashes) == 2
+        # Verify by loading each hash individually
+        chain = store.load_chain(hashes[-1])
+        assert chain[0].parts[0].text == "First"
+        assert chain[1].parts[0].text == "Second"
+
+
+class TestTruncationWithTools:
+    def test_tool_turns_are_removed_after_truncation(self, store, mock_model):
+        thread_id = store.create_thread(name="ToolTest")
+
+        def echo(text: str) -> str:
+            return text
+
+        tool = llm.Tool.function(echo)
+        mock_model.enqueue(
+            [llm.parts.ToolCallPart(name="echo", arguments={"text": "hi"}, tool_call_id="t1")]
+        )
+        response = mock_model.prompt("Echo hi", tools=[tool])
+        response.text()
+        store.log(response, thread_id=thread_id)
+
+        # Now a follow-up that uses the tool result
+        mock_model.enqueue(["You said hi"])
+        response2 = mock_model.prompt("What did I say?", tool_results=[
+            llm.ToolResult(name="echo", output="hi", tool_call_id="t1")
+        ])
+        response2.text()
+        store.log(response2, thread_id=thread_id)
+
+        assert store.db["turns"].count == 2
+
+        # Truncate after the tool call (before the follow-up)
+        hashes = store.message_hashes(thread_id)
+        # Messages: user, assistant(tool_call), tool(result), user(follow-up), assistant(reply)
+        assert len(hashes) >= 3
+        # Truncate after the tool_call message (index 1)
+        store.truncate_thread(thread_id, hashes[1])
+
+        # Only the first turn remains
+        assert store.db["turns"].count == 1
+        messages = store.thread_messages(thread_id)
+        assert messages[-1].role == "assistant"
+
+    def test_truncation_then_continuation_has_correct_context(self, store, mock_model):
+        """After truncation, continuing the conversation must not see deleted msgs."""
+        thread_id = store.create_thread(name="ContinueTest")
+
+        # First exchange
+        mock_model.enqueue(["Hello, I'm the assistant."])
+        response = mock_model.prompt("Hi")
+        response.text()
+        store.log(response, thread_id=thread_id)
+
+        # Second exchange - user reveals a secret
+        mock_model.enqueue(["I'll keep that secret."])
+        response2 = mock_model.prompt("My secret is X42")
+        response2.text()
+        store.log(response2, thread_id=thread_id)
+
+        # Third exchange - assistant uses the secret
+        mock_model.enqueue(["Your secret is X42, as you told me."])
+        response3 = mock_model.prompt("What's my secret?")
+        response3.text()
+        store.log(response3, thread_id=thread_id)
+
+        assert store.db["turns"].count == 3
+
+        # Truncate after the first exchange (before the secret was shared)
+        hashes = store.message_hashes(thread_id)
+        # Messages: user(Hi), assistant(Hello), user(secret), assistant(keep), user(what), assistant(X42)
+        # Truncate after index 1 (assistant says Hello)
+        store.truncate_thread(thread_id, hashes[1])
+
+        messages = store.thread_messages(thread_id)
+        assert len(messages) == 2
+        # Verify the secret is NOT in the chain
+        all_text = " ".join(
+            p.text for msg in messages
+            for p in msg.parts if hasattr(p, "text")
+        )
+        assert "X42" not in all_text
+
+
+class TestTruncationWithAttachments:
+    def test_attachment_messages_are_truncated(self, store):
+        thread_id = store.create_thread(name="AttTest")
+        store.append(thread_id, [
+            llm.user("Describe this", Attachment(type="image/png", content=b"bytes")),
+            llm.assistant("A nice image"),
+            llm.user("More detail"),
+            llm.assistant("Sure, here's more"),
+        ])
+
+        hashes = store.message_hashes(thread_id)
+        assert len(hashes) == 4
+
+        # Truncate after the first exchange
+        store.truncate_thread(thread_id, hashes[1])
+
+        messages = store.thread_messages(thread_id)
+        assert len(messages) == 2
+        # The attachment should still be in the first message
+        from llm.parts import AttachmentPart
+        assert any(isinstance(p, AttachmentPart) for p in messages[0].parts)
+
+
+class TestTruncationEdgeCases:
+    def test_truncate_at_root_leaves_one_message(self, store):
+        thread_id = store.create_thread()
+        store.append(thread_id, [llm.user("First"), llm.assistant("Second")])
+        hashes = store.message_hashes(thread_id)
+        store.truncate_thread(thread_id, hashes[0])
+        assert len(store.thread_messages(thread_id)) == 1
+
+    def test_truncate_already_truncated_thread(self, store):
+        thread_id = store.create_thread()
+        store.append(thread_id, [
+            llm.user("A"), llm.assistant("B"),
+            llm.user("C"), llm.assistant("D"),
+        ])
+        hashes = store.message_hashes(thread_id)
+        store.truncate_thread(thread_id, hashes[2])  # keep A, B, C
+        assert len(store.thread_messages(thread_id)) == 3
+        # Truncate again
+        hashes = store.message_hashes(thread_id)
+        store.truncate_thread(thread_id, hashes[1])  # keep A, B
+        assert len(store.thread_messages(thread_id)) == 2
+
+    def test_fork_then_truncate_original_preserves_fork(self, store):
+        original = store.create_thread(name="Original")
+        store.append(original, [
+            llm.user("A"), llm.assistant("B"),
+            llm.user("C"), llm.assistant("D"),
+        ])
+        hashes = store.message_hashes(original)
+
+        # Fork at index 1 (after "B")
+        forked = store.fork(hashes[1], name="Forked", forked_from=original)
+        assert len(store.thread_messages(forked)) == 2
+
+        # Truncate original at index 3 (after "D" - no-op truncate)
+        store.truncate_thread(original, hashes[3])
+        assert len(store.thread_messages(original)) == 4
+
+        # Fork still has its messages
+        assert len(store.thread_messages(forked)) == 2
+
+    def test_fork_then_truncate_fork_keeps_original(self, store):
+        original = store.create_thread(name="Original")
+        store.append(original, [
+            llm.user("A"), llm.assistant("B"),
+            llm.user("C"), llm.assistant("D"),
+        ])
+        hashes = store.message_hashes(original)
+
+        forked = store.fork(hashes[1], name="Forked", forked_from=original)
+        # Truncate the fork
+        store.truncate_thread(forked, hashes[0])
+        assert len(store.thread_messages(forked)) == 1
+        # Original still intact
+        assert len(store.thread_messages(original)) == 4
+
+    def test_truncate_updates_thread_tip(self, store):
+        thread_id = store.create_thread()
+        store.append(thread_id, [
+            llm.user("A"), llm.assistant("B"), llm.user("C"),
+        ])
+        hashes = store.message_hashes(thread_id)
+        store.truncate_thread(thread_id, hashes[1])
+        assert store.thread_tip(thread_id) == hashes[1]
+
+    def test_truncate_to_nonexistent_message_hash_raises_keyerror(self, store):
+        thread_id = store.create_thread()
+        store.append(thread_id, [llm.user("Hi")])
+        with pytest.raises(KeyError):
+            store.truncate_thread(thread_id, "b2:00000000000000000000000000000000")
